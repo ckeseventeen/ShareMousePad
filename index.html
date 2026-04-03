@@ -1,0 +1,296 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+    <title>ShareMouse pad</title>
+    <style>
+        :root {
+            --bg-color: #0f172a;
+            --text-color: #e2e8f0;
+            --accent: #3b82f6;
+            --panel-bg: #1e293b;
+            --font: 'Inter', -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+        }
+
+        body, html {
+            margin: 0;
+            padding: 0;
+            width: 100vw;
+            height: 100vh;
+            background-color: var(--bg-color);
+            color: var(--text-color);
+            font-family: var(--font);
+            overflow: hidden;
+            touch-action: none; /* Prevent default scroll/zoom behaviors */
+            display: flex;
+            flex-direction: column;
+        }
+
+        /* Overlay for Auth */
+        #auth-overlay {
+            position: absolute;
+            top: 0; left: 0; right: 0; bottom: 0;
+            background: rgba(15, 23, 42, 0.95);
+            backdrop-filter: blur(8px);
+            z-index: 100;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            flex-direction: column;
+            transition: opacity 0.3s;
+        }
+
+        #auth-overlay h2 { margin-bottom: 20px; font-weight: 500; }
+        
+        .pin-input {
+            background: var(--panel-bg);
+            border: 2px solid #334155;
+            color: white;
+            padding: 12px 20px;
+            font-size: 24px;
+            border-radius: 12px;
+            text-align: center;
+            letter-spacing: 4px;
+            width: 150px;
+            transition: border-color 0.2s;
+            outline: none;
+        }
+
+        .pin-input:focus { border-color: var(--accent); }
+
+        .btn {
+            margin-top: 20px;
+            background: var(--accent);
+            color: white;
+            border: none;
+            padding: 12px 30px;
+            font-size: 18px;
+            border-radius: 8px;
+            cursor: pointer;
+            box-shadow: 0 4px 15px rgba(59, 130, 246, 0.3);
+            transition: transform 0.1s, background 0.2s;
+        }
+
+        .btn:active { transform: scale(0.95); }
+
+        /* Main App Area */
+        #touch-area {
+            flex: 1;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            position: relative;
+            background: radial-gradient(circle at center, #1e293b 0%, #0f172a 100%);
+        }
+
+        .instruction {
+            color: #64748b;
+            font-size: 1.2rem;
+            pointer-events: none;
+            user-select: none;
+        }
+
+        /* Clipboard Panel */
+        #clipboard-panel {
+            height: 120px;
+            background: var(--panel-bg);
+            border-top: 1px solid #334155;
+            padding: 15px;
+            display: flex;
+            flex-direction: column;
+            gap: 8px;
+            box-shadow: 0 -4px 20px rgba(0,0,0,0.2);
+        }
+
+        #clipboard-panel h3 {
+            margin: 0;
+            font-size: 14px;
+            color: #94a3b8;
+            font-weight: 500;
+        }
+
+        #clipboard-input {
+            flex: 1;
+            background: #0f172a;
+            border: 1px solid #334155;
+            border-radius: 8px;
+            color: var(--text-color);
+            padding: 10px;
+            resize: none;
+            font-family: inherit;
+            outline: none;
+            font-size: 14px;
+        }
+
+        #clipboard-input:focus { border-color: var(--accent); }
+        
+        .status-dot {
+            position: absolute;
+            top: 20px;
+            right: 20px;
+            width: 12px;
+            height: 12px;
+            border-radius: 50%;
+            background: #ef4444; /* red for disconnected */
+            box-shadow: 0 0 10px rgba(239, 68, 68, 0.5);
+            transition: background 0.3s, box-shadow 0.3s;
+        }
+        .status-dot.connected {
+            background: #22c55e;
+            box-shadow: 0 0 10px rgba(34, 197, 94, 0.5);
+        }
+    </style>
+</head>
+<body>
+
+    <!-- Auth Overlay -->
+    <div id="auth-overlay">
+        <h2>Enter PC PIN Code</h2>
+        <input type="password" inputmode="numeric" class="pin-input" id="pin-code" maxlength="4" placeholder="----">
+        <button class="btn" onclick="connect()">Connect</button>
+        <p id="auth-error" style="color: #ef4444; display: none; margin-top: 10px;">Invalid PIN</p>
+    </div>
+
+    <!-- Main Workspace -->
+    <div id="touch-area">
+        <div class="status-dot" id="status-indicator"></div>
+        <div class="instruction">Swipe to move • Tap to click</div>
+    </div>
+
+    <div id="clipboard-panel">
+        <h3>PC Clipboard</h3>
+        <textarea id="clipboard-input" placeholder="Type here to send to PC, or PC copied text will appear here..."></textarea>
+    </div>
+
+    <script>
+        let ws = null;
+        let authPin = "";
+        const overlay = document.getElementById('auth-overlay');
+        const errText = document.getElementById('auth-error');
+        const touchArea = document.getElementById('touch-area');
+        const clipboardInput = document.getElementById('clipboard-input');
+        const statusDot = document.getElementById('status-indicator');
+
+        // Touch handling variables
+        let lastTouchX = 0;
+        let lastTouchY = 0;
+        let isMoving = false;
+        let pendingDeltaX = 0;
+        let pendingDeltaY = 0;
+        let animationFrameRequested = false;
+
+        function connect() {
+            authPin = document.getElementById('pin-code').value;
+            if (!authPin) return;
+
+            const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+            ws = new WebSocket(`${protocol}//${window.location.host}/ws`);
+
+            ws.onopen = () => {
+                // Auth handshake
+                ws.send(JSON.stringify({ type: 'auth', pin: authPin }));
+            };
+
+            ws.onmessage = (event) => {
+                const data = JSON.parse(event.data);
+                if (data.type === 'auth_result') {
+                    if (data.success) {
+                        overlay.style.opacity = '0';
+                        setTimeout(() => overlay.style.display = 'none', 300);
+                        statusDot.classList.add('connected');
+                        // Request fullscreen
+                        if (document.documentElement.requestFullscreen) {
+                            document.documentElement.requestFullscreen().catch(e => console.log("Fullscreen ignored", e));
+                        }
+                    } else {
+                        errText.style.display = 'block';
+                        ws.close();
+                    }
+                } else if (data.type === 'clipboard_update') {
+                    // PC -> iPad
+                    if (document.activeElement !== clipboardInput) {
+                        clipboardInput.value = data.content;
+                    }
+                }
+            };
+
+            ws.onclose = () => {
+                statusDot.classList.remove('connected');
+                overlay.style.display = 'flex';
+                overlay.style.opacity = '1';
+                errText.innerText = "Disconnected reconnecting required.";
+                errText.style.display = 'block';
+            };
+        }
+
+        // Send batched movements via requestAnimationFrame
+        function sendMovement() {
+            if (pendingDeltaX !== 0 || pendingDeltaY !== 0) {
+                if (ws && ws.readyState === WebSocket.OPEN) {
+                    ws.send(JSON.stringify({
+                        type: 'move',
+                        dx: pendingDeltaX,
+                        dy: pendingDeltaY
+                    }));
+                }
+                pendingDeltaX = 0;
+                pendingDeltaY = 0;
+            }
+            animationFrameRequested = false;
+        }
+
+        // Touch event listeners
+        touchArea.addEventListener('touchstart', (e) => {
+            e.preventDefault(); // Prevents zooming and scrolling
+            if (e.touches.length > 0) {
+                lastTouchX = e.touches[0].clientX;
+                lastTouchY = e.touches[0].clientY;
+                isMoving = false;
+            }
+        }, { passive: false });
+
+        touchArea.addEventListener('touchmove', (e) => {
+            e.preventDefault();
+            if (e.touches.length > 0) {
+                isMoving = true;
+                const currentX = e.touches[0].clientX;
+                const currentY = e.touches[0].clientY;
+                
+                // Sensitivity multiplier (adjustable)
+                const sensitivity = 2.0;
+
+                pendingDeltaX += (currentX - lastTouchX) * sensitivity;
+                pendingDeltaY += (currentY - lastTouchY) * sensitivity;
+
+                lastTouchX = currentX;
+                lastTouchY = currentY;
+
+                if (!animationFrameRequested) {
+                    animationFrameRequested = true;
+                    requestAnimationFrame(sendMovement);
+                }
+            }
+        }, { passive: false });
+
+        touchArea.addEventListener('touchend', (e) => {
+            e.preventDefault();
+            // If the finger was lifted without moving, treat as a click
+            if (!isMoving && ws && ws.readyState === WebSocket.OPEN) {
+                ws.send(JSON.stringify({ type: 'click' }));
+            }
+            isMoving = false;
+        }, { passive: false });
+
+        // iPad -> PC Clipboard sync
+        clipboardInput.addEventListener('input', (e) => {
+            if (ws && ws.readyState === WebSocket.OPEN) {
+                ws.send(JSON.stringify({
+                    type: 'clipboard_set',
+                    content: e.target.value
+                }));
+            }
+        });
+    </script>
+</body>
+</html>
